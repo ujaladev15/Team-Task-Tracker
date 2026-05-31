@@ -1,0 +1,550 @@
+openapi: 3.0.3
+info:
+  title: Team Task Tracker API
+  description: |
+    REST API for a team-based task tracker with JWT authentication, RBAC, and Redis caching.
+
+    ## Roles
+    - **ADMIN** — Full access: manage users, projects, tasks
+    - **MANAGER** — Manage projects and tasks, assign members
+    - **MEMBER** — View and update only tasks assigned to them
+
+    ## Status Transitions
+    ```
+    TODO → IN_PROGRESS → IN_REVIEW → DONE
+                  ↘ BLOCKED (from any active state)
+    BLOCKED → TODO | IN_PROGRESS
+    DONE (terminal)
+    ```
+  version: 1.0.0
+
+servers:
+  - url: http://localhost:3000/api/v1
+    description: Local development
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        status:
+          type: integer
+          example: 400
+        code:
+          type: string
+          example: VALIDATION_ERROR
+        message:
+          type: string
+          example: "due_date must be a future date"
+
+    User:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        email: { type: string, format: email }
+        role: { type: string, enum: [ADMIN, MANAGER, MEMBER] }
+        isActive: { type: boolean }
+        createdAt: { type: string, format: date-time }
+
+    Project:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string, nullable: true }
+        organizationId: { type: string, format: uuid }
+        createdAt: { type: string, format: date-time }
+
+    Task:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        description: { type: string, nullable: true }
+        priority: { type: string, enum: [LOW, MEDIUM, HIGH] }
+        status: { type: string, enum: [TODO, IN_PROGRESS, IN_REVIEW, DONE, BLOCKED] }
+        assignee: { $ref: '#/components/schemas/User', nullable: true }
+        creator: { $ref: '#/components/schemas/User' }
+        project: { $ref: '#/components/schemas/Project' }
+        dueDate: { type: string, format: date-time, nullable: true }
+        completedAt: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time }
+
+    TokenResponse:
+      type: object
+      properties:
+        accessToken: { type: string }
+        refreshToken: { type: string, format: uuid }
+
+    Pagination:
+      type: object
+      properties:
+        total: { type: integer }
+        page: { type: integer }
+        limit: { type: integer }
+        totalPages: { type: integer }
+
+security:
+  - BearerAuth: []
+
+paths:
+  # ── Health ──────────────────────────────────────────────────────────────────
+  /health:
+    get:
+      summary: Health check
+      security: []
+      tags: [Health]
+      responses:
+        '200':
+          description: OK
+
+  # ── Auth ────────────────────────────────────────────────────────────────────
+  /auth/register:
+    post:
+      summary: Register a new user
+      security: []
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password, organizationName]
+              properties:
+                name: { type: string, minLength: 2 }
+                email: { type: string, format: email }
+                password: { type: string, minLength: 8, description: "Min 8 chars, 1 uppercase, 1 number" }
+                organizationName: { type: string }
+                role: { type: string, enum: [ADMIN, MANAGER, MEMBER], default: MEMBER }
+            example:
+              name: Alice Admin
+              email: alice@acme.com
+              password: Password123!
+              organizationName: Acme Corp
+              role: ADMIN
+      responses:
+        '201':
+          description: User registered
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    allOf:
+                      - $ref: '#/components/schemas/TokenResponse'
+                      - type: object
+                        properties:
+                          user: { $ref: '#/components/schemas/User' }
+        '400':
+          description: Validation error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /auth/login:
+    post:
+      summary: Login
+      security: []
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+            example:
+              email: admin@acme.com
+              password: Password123!
+      responses:
+        '200':
+          description: Tokens returned
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    allOf:
+                      - $ref: '#/components/schemas/TokenResponse'
+                      - type: object
+                        properties:
+                          user: { $ref: '#/components/schemas/User' }
+        '401':
+          description: Invalid credentials
+
+  /auth/refresh:
+    post:
+      summary: Rotate tokens
+      security: []
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken: { type: string, format: uuid }
+      responses:
+        '200':
+          description: New token pair
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/TokenResponse' }
+
+  /auth/logout:
+    post:
+      summary: Logout (invalidates refresh token)
+      tags: [Auth]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                refreshToken: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Logged out
+
+  /auth/me:
+    get:
+      summary: Get current user
+      tags: [Auth]
+      responses:
+        '200':
+          description: Current user
+
+  # ── Users ────────────────────────────────────────────────────────────────────
+  /users:
+    get:
+      summary: List org members
+      tags: [Users]
+      responses:
+        '200':
+          description: User list
+
+  /users/{id}:
+    get:
+      summary: Get user by ID
+      tags: [Users]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: User details
+        '404':
+          description: Not found
+
+    patch:
+      summary: Update user (ADMIN can change role/status; users can update own name)
+      tags: [Users]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                role: { type: string, enum: [ADMIN, MANAGER, MEMBER] }
+                isActive: { type: boolean }
+      responses:
+        '200':
+          description: Updated user
+
+    delete:
+      summary: Deactivate user (ADMIN only — soft delete)
+      tags: [Users]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204':
+          description: Deactivated
+
+  # ── Projects ─────────────────────────────────────────────────────────────────
+  /projects:
+    get:
+      summary: List projects in org
+      tags: [Projects]
+      responses:
+        '200':
+          description: Project list
+
+    post:
+      summary: Create project (ADMIN, MANAGER)
+      tags: [Projects]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                description: { type: string }
+      responses:
+        '201':
+          description: Created project
+
+  /projects/{id}:
+    get:
+      summary: Get project
+      tags: [Projects]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Project detail
+
+    patch:
+      summary: Update project (ADMIN, MANAGER)
+      tags: [Projects]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                description: { type: string, nullable: true }
+      responses:
+        '200':
+          description: Updated
+
+    delete:
+      summary: Delete project (ADMIN only)
+      tags: [Projects]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204':
+          description: Deleted
+
+  # ── Tasks ─────────────────────────────────────────────────────────────────────
+  /tasks:
+    get:
+      summary: List tasks (MEMBER sees only assigned tasks)
+      tags: [Tasks]
+      parameters:
+        - in: query
+          name: status
+          schema: { type: string, enum: [TODO, IN_PROGRESS, IN_REVIEW, DONE, BLOCKED] }
+        - in: query
+          name: priority
+          schema: { type: string, enum: [LOW, MEDIUM, HIGH] }
+        - in: query
+          name: assigneeId
+          schema: { type: string, format: uuid }
+        - in: query
+          name: projectId
+          schema: { type: string, format: uuid }
+        - in: query
+          name: page
+          schema: { type: integer, default: 1 }
+        - in: query
+          name: limit
+          schema: { type: integer, default: 20, maximum: 100 }
+      responses:
+        '200':
+          description: Paginated task list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/Task' } }
+                  meta: { $ref: '#/components/schemas/Pagination' }
+
+    post:
+      summary: Create task (ADMIN, MANAGER)
+      tags: [Tasks]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title, projectId]
+              properties:
+                title: { type: string }
+                description: { type: string }
+                priority: { type: string, enum: [LOW, MEDIUM, HIGH], default: MEDIUM }
+                assigneeId: { type: string, format: uuid }
+                projectId: { type: string, format: uuid }
+                dueDate: { type: string, format: date-time, description: "Must be a future date" }
+            example:
+              title: Implement login page
+              description: Build the login page with email and password fields
+              priority: HIGH
+              projectId: 00000000-0000-0000-0000-000000000001
+              dueDate: "2025-12-31T23:59:59Z"
+      responses:
+        '201':
+          description: Created task
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Task' }
+        '400':
+          description: Validation error (e.g., due_date in the past)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example:
+                status: 400
+                code: VALIDATION_ERROR
+                message: "due_date must be a future date"
+
+  /tasks/{id}:
+    get:
+      summary: Get task (MEMBER can only view assigned tasks)
+      tags: [Tasks]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Task with status history
+
+    patch:
+      summary: Update task fields (ADMIN, MANAGER)
+      tags: [Tasks]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+                description: { type: string, nullable: true }
+                priority: { type: string, enum: [LOW, MEDIUM, HIGH] }
+                assigneeId: { type: string, format: uuid, nullable: true }
+                dueDate: { type: string, format: date-time, nullable: true }
+      responses:
+        '200':
+          description: Updated task
+
+    delete:
+      summary: Delete task (ADMIN, MANAGER)
+      tags: [Tasks]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204':
+          description: Deleted
+
+  /tasks/{id}/status:
+    patch:
+      summary: Advance task status (assignee, MANAGER, ADMIN — enforces transition rules)
+      tags: [Tasks]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [TODO, IN_PROGRESS, IN_REVIEW, DONE, BLOCKED] }
+            example:
+              status: IN_PROGRESS
+      responses:
+        '200':
+          description: Updated task
+        '400':
+          description: Invalid transition
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example:
+                status: 400
+                code: BAD_REQUEST
+                message: "Cannot transition from DONE to TODO. Allowed: none"
+
+  # ── Analytics (ADMIN, MANAGER) ──────────────────────────────────────────────
+  /analytics/overdue:
+    get:
+      summary: Overdue task count per user + avg completion time
+      tags: [Analytics]
+      responses:
+        '200':
+          description: Analytics data
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        user: { $ref: '#/components/schemas/User' }
+                        overdueCount: { type: integer }
+                        avgCompletionTimeHours: { type: number, nullable: true }
+                        completedTaskCount: { type: integer }
+
+  /analytics/summary:
+    get:
+      summary: Org-wide task distribution summary
+      tags: [Analytics]
+      responses:
+        '200':
+          description: Summary statistics
